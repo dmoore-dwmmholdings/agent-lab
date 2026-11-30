@@ -43,6 +43,7 @@ ln -sfn "$repo_dir/start-codex" "$bin_dir/codex-lab"
 ln -sfn "$repo_dir/start-claude" "$bin_dir/claude-lab"
 ln -sfn "$repo_dir/lume-lab" "$bin_dir/lume-lab"
 ln -sfn "$repo_dir/agent-lab" "$bin_dir/agent-lab"
+ln -sfn "$repo_dir/owner-presence" "$bin_dir/owner-presence"
 
 if [[ "$prebuild" == 1 ]]; then
   "$repo_dir/start-codex" build

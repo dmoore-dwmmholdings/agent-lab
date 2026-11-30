@@ -403,6 +403,123 @@ Agent Lab pins Framewatch to version `0.8.5`. Override that default with
 | `codex-lab gui` / `claude-lab gui` | Fast visual testing and Linux/X11 Framewatch. macOS and Windows | Not macOS; cannot capture host macOS or Windows windows |
 | `codex-lab lume` / `claude-lab lume` | Xcode and native macOS Framewatch. macOS only | First VM download/setup is large and slower |
 
+## Owner presence
+
+`owner-presence` tells an agent if the owner is at this Mac. Use it to pause
+headed runs (browser windows, simulators, UI automation) while the owner uses
+the Mac, and to resume them when the owner is away. The script runs on the
+host Mac, not in a Docker lab. It needs Bash 3.2 and no install step.
+`install.sh` also links it into the same bin folder as the lab commands.
+
+```sh
+owner-presence status [--json]          # prints present or away
+owner-presence wait-away [--timeout S]  # blocks until the owner is away
+owner-presence run [--] <cmd...>        # pauses cmd while the owner is present
+```
+
+Exit codes:
+
+| Code | Meaning |
+| --- | --- |
+| `0` | Away. `wait-away` exits with `0` when the owner is away. |
+| `10` | Present. `wait-away --timeout` also exits with `10` at the timeout. |
+| `2` | Usage or config error. |
+| `1` | Other error. |
+
+`run` exits with the exit code of the command. A command that a signal stops
+gives `128` plus the signal number.
+
+### How the script decides
+
+The script uses only macOS state that needs no extra permission. It checks
+these signals in this order. The first signal that matches gives the result.
+
+1. The override file holds `present` or `away`. Any other text means present.
+   `auto`, an empty file or no file means "use the signals".
+2. The login window has the console: away. Another user has the console: present.
+3. The screen is locked (`CGSSessionScreenIsLocked` in `ioreg -n Root`, or
+   Quartz if the Python has it): away.
+4. All displays are asleep (`IODisplayWrangler` or `IOMobileFramebufferShim`
+   power state): away.
+5. The HID idle time (`HIDIdleTime` from `ioreg -c IOHIDSystem`) is equal to
+   or more than the idle threshold: away. Less: present.
+
+If a signal fails or gives an unknown value, the script does not use it. If
+the idle time is unknown, the result is present. Any doubt gives present, so
+that an agent never drives the UI while the owner can use it.
+
+**Warning:** A tool that sends real keyboard or mouse events resets the HID
+idle time. The owner then looks present, and `run` pauses that tool. Tools
+that drive a browser through a protocol (Playwright, CDP) do not reset it.
+
+### Settings
+
+Environment variables win over the config file. The config file is
+`~/.agent-presence/config`, with one `key=value` per line. The script reads
+the file and never runs it.
+
+| Variable | Config key | Default | Meaning |
+| --- | --- | --- | --- |
+| `OWNER_PRESENCE_IDLE_THRESHOLD` | `idle_threshold` | `300` | Seconds without input until away. |
+| `OWNER_PRESENCE_POLL_INTERVAL` | `poll_interval` | `5` | Seconds between checks. |
+| `OWNER_PRESENCE_RESUME_HYSTERESIS` | `resume_hysteresis` | `30` | Seconds that away must hold before `wait-away` returns or `run` resumes. |
+| `OWNER_PRESENCE_USE_DISPLAY_SLEEP` | `use_display_sleep` | `1` | `0` ignores display sleep. |
+| `OWNER_PRESENCE_QUIET` | none | `0` | `1` stops the progress messages from `run`. |
+| `OWNER_PRESENCE_DIR` | none | `~/.agent-presence` | Folder for the config file and the override file. |
+| `OWNER_PRESENCE_CONFIG` | none | `$OWNER_PRESENCE_DIR/config` | Path of the config file. |
+| `OWNER_PRESENCE_OVERRIDE` | none | `$OWNER_PRESENCE_DIR/override` | Path of the override file. |
+
+To pause all agents until you change it, run
+`mkdir -p ~/.agent-presence && echo present > ~/.agent-presence/override`.
+To go back to the signals, write `auto` to the file.
+
+### How `run` works
+
+`run` does not start the command while the owner is present. It starts the
+command in a new process group. When the owner is present, `run` sends
+`SIGSTOP` to the group. When the owner is away for the hysteresis time, `run`
+sends `SIGCONT` to the group.
+
+`run` sends `SIGINT`, `SIGTERM` and `SIGHUP` to the group. It resumes the
+group first, so that the command can handle the signal. When `run` exits, it
+always resumes the group. If `run` exits before the command ends, it also
+sends `SIGTERM` to the group. If `SIGKILL` stops `run`, a paused command
+stays paused. To resume it, run `kill -CONT -- -<pid>`.
+
+The command is not in the foreground process group of the terminal. If it
+reads from the terminal, it stops. Give it input from a file or from
+`/dev/null`.
+
+### How agents use this
+
+Copy one of these patterns into the project. The patterns use the full path,
+so that they work on a Mac without `install.sh`.
+
+```sh
+presence=/Volumes/Code/automation/agent-lab/owner-presence
+
+# Gate: wait until the owner is away, then start the headed run.
+# Stop with an error if the owner does not leave within 1 hour.
+"$presence" wait-away --timeout 3600 || { echo "owner present, run skipped" >&2; exit 75; }
+npx playwright test --headed
+
+# Wrap: start when the owner is away, pause while the owner is present.
+"$presence" run -- npx playwright test --headed
+
+# Check once, for example before each step of a long job.
+if "$presence" status >/dev/null; then echo "away"; else echo "present or error"; fi
+```
+
+Treat every exit code other than `0` as "do not drive the UI". To get the
+reason, use `status --json`:
+
+```json
+{"state":"present","reason":"recent_input","idle_seconds":4,"idle_threshold":300,"screen_locked":false,"display":"awake","console":"self","override":"auto"}
+```
+
+The tests stub `ioreg` and `stat` and need no Mac. Run them with
+`tests/owner-presence-test.sh`.
+
 ## Security boundary
 
 Agents run with unrestricted in-container permissions, but the container is

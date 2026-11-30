@@ -1,0 +1,502 @@
+#!/usr/bin/env bash
+# owner-presence: tell agents whether the owner is at this Mac.
+#
+# The signal uses only macOS state that needs no extra permission:
+#   - HID idle time (ioreg IOHIDSystem HIDIdleTime)
+#   - screen lock (IOConsoleUsers CGSSessionScreenIsLocked, or Quartz if present)
+#   - display sleep (IODisplayWrangler or IOMobileFramebufferShim power state)
+#   - the console user (login window means away)
+#   - a manual override file
+#
+# Fail safe: any doubt or error counts as "present".
+#
+# Exit codes: 0 = away, 10 = present, 2 = usage or config error,
+# 1 = other error. `run` passes the exit code of its command through.
+
+set -u
+
+readonly EXIT_AWAY=0
+readonly EXIT_PRESENT=10
+readonly EXIT_USAGE=2
+
+PROG=owner-presence
+
+usage() {
+  cat <<'EOF'
+Usage:
+  owner-presence status [--json]        Print "present" or "away".
+  owner-presence wait-away [--timeout S] Block until the owner is away.
+  owner-presence run [--] <cmd...>       Run cmd. Pause it (SIGSTOP) while the
+                                         owner is present, resume (SIGCONT) when away.
+  owner-presence help
+
+Exit codes: 0 away, 10 present (also wait-away timeout), 2 usage or config
+error, 1 other error. "run" exits with the exit code of cmd.
+
+Settings (environment variables win over the config file):
+  OWNER_PRESENCE_IDLE_THRESHOLD    idle_threshold     seconds without input until away (300)
+  OWNER_PRESENCE_POLL_INTERVAL     poll_interval      seconds between checks (5)
+  OWNER_PRESENCE_RESUME_HYSTERESIS resume_hysteresis  seconds away must hold before resume (30)
+  OWNER_PRESENCE_USE_DISPLAY_SLEEP use_display_sleep  1 = display sleep means away (1)
+  OWNER_PRESENCE_QUIET                                1 = no progress messages from run
+  OWNER_PRESENCE_DIR      state folder (~/.agent-presence)
+  OWNER_PRESENCE_CONFIG   config file ($OWNER_PRESENCE_DIR/config), key=value lines
+  OWNER_PRESENCE_OVERRIDE override file ($OWNER_PRESENCE_DIR/override):
+                          present, away or auto
+EOF
+}
+
+die_usage() {
+  echo "$PROG: $*" >&2
+  echo "Run '$PROG help' for usage." >&2
+  exit "$EXIT_USAGE"
+}
+
+say() {
+  [ "${OWNER_PRESENCE_QUIET:-0}" = 1 ] && return 0
+  echo "$PROG: $*" >&2
+}
+
+is_number() {
+  case "$1" in
+    '' | *[!0-9.]* | *.*.* | .* | *.) return 1 ;;
+  esac
+  return 0
+}
+
+is_int() {
+  case "$1" in
+    '' | *[!0-9]*) return 1 ;;
+  esac
+  return 0
+}
+
+# ---------------------------------------------------------------- settings
+
+STATE_DIR=${OWNER_PRESENCE_DIR:-${HOME:-}/.agent-presence}
+CONFIG_FILE=${OWNER_PRESENCE_CONFIG:-$STATE_DIR/config}
+OVERRIDE_FILE=${OWNER_PRESENCE_OVERRIDE:-$STATE_DIR/override}
+
+IOREG=${OWNER_PRESENCE_IOREG:-ioreg}
+STAT=${OWNER_PRESENCE_STAT:-stat}
+PYTHON=${OWNER_PRESENCE_PYTHON:-python3}
+
+IDLE_THRESHOLD=300
+POLL_INTERVAL=5
+RESUME_HYSTERESIS=30
+USE_DISPLAY_SLEEP=1
+HYSTERESIS_S=30
+
+# Read key=value lines. The file is parsed, never sourced.
+load_config() {
+  [ -f "$CONFIG_FILE" ] || return 0
+  if [ ! -r "$CONFIG_FILE" ]; then
+    die_usage "cannot read config file $CONFIG_FILE"
+  fi
+  local line key value
+  while IFS= read -r line || [ -n "$line" ]; do
+    line=${line%%#*}
+    line=$(printf '%s' "$line" | tr -d ' \t\r')
+    [ -z "$line" ] && continue
+    case "$line" in
+      *=*) ;;
+      *) die_usage "bad line in $CONFIG_FILE (expected key=value)" ;;
+    esac
+    key=${line%%=*}
+    value=${line#*=}
+    case "$key" in
+      idle_threshold) IDLE_THRESHOLD=$value ;;
+      poll_interval) POLL_INTERVAL=$value ;;
+      resume_hysteresis) RESUME_HYSTERESIS=$value ;;
+      use_display_sleep) USE_DISPLAY_SLEEP=$value ;;
+      *) die_usage "unknown key '$key' in $CONFIG_FILE" ;;
+    esac
+  done <"$CONFIG_FILE"
+}
+
+load_settings() {
+  load_config
+  IDLE_THRESHOLD=${OWNER_PRESENCE_IDLE_THRESHOLD:-$IDLE_THRESHOLD}
+  POLL_INTERVAL=${OWNER_PRESENCE_POLL_INTERVAL:-$POLL_INTERVAL}
+  RESUME_HYSTERESIS=${OWNER_PRESENCE_RESUME_HYSTERESIS:-$RESUME_HYSTERESIS}
+  USE_DISPLAY_SLEEP=${OWNER_PRESENCE_USE_DISPLAY_SLEEP:-$USE_DISPLAY_SLEEP}
+
+  is_number "$IDLE_THRESHOLD" || die_usage "idle_threshold must be a number of seconds"
+  is_number "$POLL_INTERVAL" || die_usage "poll_interval must be a number of seconds"
+  is_number "$RESUME_HYSTERESIS" || die_usage "resume_hysteresis must be a number of seconds"
+  awk -v p="$POLL_INTERVAL" 'BEGIN { exit !(p > 0) }' ||
+    die_usage "poll_interval must be more than 0"
+  # Whole seconds, rounded up.
+  HYSTERESIS_S=$(awk -v h="$RESUME_HYSTERESIS" 'BEGIN { c = int(h); if (c < h) c++; print c }')
+  case "$USE_DISPLAY_SLEEP" in
+    0 | 1) ;;
+    *) die_usage "use_display_sleep must be 0 or 1" ;;
+  esac
+}
+
+# ------------------------------------------------------------------ probes
+# Each probe prints one value. "unknown" means the probe failed.
+
+# Seconds since the last keyboard, mouse or trackpad input.
+probe_idle() {
+  local out
+  out=$("$IOREG" -c IOHIDSystem -d 4 -r -k HIDIdleTime 2>/dev/null) || {
+    echo unknown
+    return
+  }
+  # Several entries can exist. Use the smallest: the most recent input.
+  printf '%s\n' "$out" | awk '
+    /"HIDIdleTime" = [0-9]+/ {
+      v = $0; sub(/.*"HIDIdleTime" = /, "", v); sub(/[^0-9].*/, "", v)
+      if (v != "" && (min == "" || v + 0 < min + 0)) min = v
+    }
+    END { if (min == "") print "unknown"; else printf "%d\n", min / 1000000000 }'
+}
+
+# yes, no or unknown.
+probe_locked() {
+  local out line
+  if out=$("$IOREG" -n Root -d1 2>/dev/null); then
+    line=$(printf '%s\n' "$out" | grep '"IOConsoleUsers"' | head -n 1)
+    if [ -n "$line" ]; then
+      case "$line" in
+        *'"CGSSessionScreenIsLocked"=Yes'*) echo yes ;;
+        *) echo no ;;
+      esac
+      return
+    fi
+  fi
+  # Fallback: Quartz, only if this Python has it.
+  out=$("$PYTHON" -c '
+import sys
+try:
+    import Quartz
+except Exception:
+    sys.exit(3)
+d = Quartz.CGSessionCopyCurrentDictionary()
+if d is None:
+    sys.exit(3)
+print("yes" if d.get("CGSSessionScreenIsLocked") else "no")
+' 2>/dev/null) || {
+    echo unknown
+    return
+  }
+  case "$out" in
+    yes | no) echo "$out" ;;
+    *) echo unknown ;;
+  esac
+}
+
+# asleep, awake or unknown.
+probe_display() {
+  local out states
+  # Intel Macs: IODisplayWrangler power state 0-4, 4 is on, 1 or less is off.
+  out=$("$IOREG" -r -d1 -c IODisplayWrangler 2>/dev/null) || out=
+  states=$(printf '%s\n' "$out" | grep -o '"CurrentPowerState"=[0-9]*' | sed 's/.*=//')
+  if [ -n "$states" ]; then
+    if printf '%s\n' "$states" | awk '$1 > 1 { on = 1 } END { exit !on }'; then
+      echo awake
+    else
+      echo asleep
+    fi
+    return
+  fi
+  # Apple silicon: one framebuffer per display, power state 0 is off.
+  out=$("$IOREG" -r -d1 -c IOMobileFramebufferShim 2>/dev/null) || out=
+  states=$(printf '%s\n' "$out" | grep -o '"CurrentPowerState"=[0-9]*' | sed 's/.*=//')
+  if [ -n "$states" ]; then
+    if printf '%s\n' "$states" | awk '$1 > 0 { on = 1 } END { exit !on }'; then
+      echo awake
+    else
+      echo asleep
+    fi
+    return
+  fi
+  echo unknown
+}
+
+# self, loginwindow, other or unknown.
+probe_console() {
+  local user me
+  user=$("$STAT" -f%Su /dev/console 2>/dev/null) || {
+    echo unknown
+    return
+  }
+  me=$(id -un 2>/dev/null) || me=
+  case "$user" in
+    '') echo unknown ;;
+    root | loginwindow) echo loginwindow ;;
+    "$me") echo self ;;
+    *) echo other ;;
+  esac
+}
+
+# present, away, auto or invalid.
+read_override() {
+  [ -e "$OVERRIDE_FILE" ] || {
+    echo auto
+    return
+  }
+  local v
+  v=$(tr -d ' \t\r\n' <"$OVERRIDE_FILE" 2>/dev/null) || {
+    echo invalid
+    return
+  }
+  case "$v" in
+    present | away | auto) echo "$v" ;;
+    '') echo auto ;;
+    *) echo invalid ;;
+  esac
+}
+
+# ---------------------------------------------------------------- decision
+# Sets STATE (present or away), REASON and the signal values.
+
+evaluate() {
+  OVERRIDE=$(read_override)
+  CONSOLE=$(probe_console)
+  LOCKED=$(probe_locked)
+  if [ "$USE_DISPLAY_SLEEP" = 1 ]; then
+    DISPLAY_STATE=$(probe_display)
+  else
+    DISPLAY_STATE=ignored
+  fi
+  IDLE=$(probe_idle)
+
+  case "$OVERRIDE" in
+    present) STATE=present REASON=override_present; return ;;
+    away) STATE=away REASON=override_away; return ;;
+    invalid) STATE=present REASON=override_invalid; return ;;
+  esac
+  case "$CONSOLE" in
+    loginwindow) STATE=away REASON=login_window; return ;;
+    other) STATE=present REASON=other_console_user; return ;;
+  esac
+  if [ "$LOCKED" = yes ]; then
+    STATE=away REASON=screen_locked
+    return
+  fi
+  if [ "$DISPLAY_STATE" = asleep ]; then
+    STATE=away REASON=display_asleep
+    return
+  fi
+  if ! is_int "$IDLE"; then
+    STATE=present REASON=idle_unknown
+    return
+  fi
+  if awk -v i="$IDLE" -v t="$IDLE_THRESHOLD" 'BEGIN { exit !(i >= t) }'; then
+    STATE=away REASON=idle
+  else
+    STATE=present REASON=recent_input
+  fi
+}
+
+json_value() {
+  case "$1" in
+    unknown | ignored) echo null ;;
+    yes) echo true ;;
+    no) echo false ;;
+    *) printf '"%s"\n' "$1" ;;
+  esac
+}
+
+print_json() {
+  local idle=null
+  is_int "$IDLE" && idle=$IDLE
+  printf '{"state":"%s","reason":"%s","idle_seconds":%s,"idle_threshold":%s,"screen_locked":%s,"display":%s,"console":%s,"override":"%s"}\n' \
+    "$STATE" "$REASON" "$idle" "$IDLE_THRESHOLD" \
+    "$(json_value "$LOCKED")" "$(json_value "$DISPLAY_STATE")" \
+    "$(json_value "$CONSOLE")" "$OVERRIDE"
+}
+
+# away_held SINCE: true when the owner has been away long enough to resume.
+# SINCE is the $SECONDS value at the first away check of the current streak.
+# $SECONDS counts whole seconds, so the wait is at least the hysteresis and at
+# most 1 s more.
+away_held() {
+  [ "$HYSTERESIS_S" -eq 0 ] && return 0
+  [ $((SECONDS - $1)) -gt "$HYSTERESIS_S" ]
+}
+
+# --------------------------------------------------------------- commands
+
+cmd_status() {
+  local json=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --json) json=1 ;;
+      *) die_usage "status: unknown option '$1'" ;;
+    esac
+    shift
+  done
+  load_settings
+  evaluate
+  if [ "$json" = 1 ]; then
+    print_json
+  else
+    echo "$STATE"
+  fi
+  [ "$STATE" = away ] && return "$EXIT_AWAY"
+  return "$EXIT_PRESENT"
+}
+
+# wait_away TIMEOUT (empty = no timeout). Returns 0 when away, 10 on timeout.
+wait_away() {
+  local timeout=$1 since='' start=$SECONDS
+  while :; do
+    evaluate
+    if [ "$STATE" = away ]; then
+      [ -z "$since" ] && since=$SECONDS
+      away_held "$since" && return "$EXIT_AWAY"
+    else
+      since=
+    fi
+    if [ -n "$timeout" ] && [ $((SECONDS - start)) -ge "$timeout" ]; then
+      return "$EXIT_PRESENT"
+    fi
+    sleep "$POLL_INTERVAL"
+  done
+}
+
+cmd_wait_away() {
+  local timeout=
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --timeout)
+        [ $# -ge 2 ] || die_usage "wait-away: --timeout needs a value"
+        timeout=$2
+        shift
+        ;;
+      --timeout=*) timeout=${1#--timeout=} ;;
+      *) die_usage "wait-away: unknown option '$1'" ;;
+    esac
+    shift
+  done
+  if [ -n "$timeout" ] && ! is_int "$timeout"; then
+    die_usage "wait-away: --timeout must be a whole number of seconds"
+  fi
+  load_settings
+  wait_away "$timeout"
+}
+
+CHILD=
+PAUSED=0
+SLEEPER=
+CHILD_RC=
+
+signal_group() {
+  kill "-$1" -- "-$CHILD" 2>/dev/null || kill "-$1" "$CHILD" 2>/dev/null
+}
+
+child_alive() {
+  [ -n "$CHILD" ] && kill -0 "$CHILD" 2>/dev/null
+}
+
+# Always resume the child when this script exits. An unplanned exit also
+# stops the child, so that it never runs without supervision.
+run_cleanup() {
+  [ -n "$SLEEPER" ] && kill "$SLEEPER" 2>/dev/null
+  if child_alive; then
+    signal_group CONT
+    if [ -z "$CHILD_RC" ]; then
+      signal_group TERM
+    fi
+  fi
+}
+
+# Forward a signal to the child group. Resume first, so that the child can
+# handle the signal.
+forward() {
+  local sig=$1
+  [ -n "$SLEEPER" ] && kill "$SLEEPER" 2>/dev/null
+  if child_alive; then
+    say "got SIG$sig; sending it to the command"
+    signal_group CONT
+    PAUSED=0
+    signal_group "$sig"
+  fi
+}
+
+cmd_run() {
+  [ "${1:-}" = -- ] && shift
+  [ $# -gt 0 ] || die_usage "run: no command given"
+  load_settings
+
+  local since='' slice every tick=0
+  # Sleep in slices of at most 1 s, so that the end of the command is seen fast.
+  slice=$(awk -v p="$POLL_INTERVAL" 'BEGIN { print (p < 1) ? p : 1 }')
+  every=$(awk -v p="$POLL_INTERVAL" -v s="$slice" 'BEGIN {
+    n = p / s; c = int(n); if (c < n) c++; print c }')
+
+  trap run_cleanup EXIT
+  trap 'forward INT' INT
+  trap 'forward TERM' TERM
+  trap 'forward HUP' HUP
+
+  # Do not start the command while the owner is present.
+  evaluate
+  if [ "$STATE" != away ]; then
+    say "owner present ($REASON); waiting before start"
+    wait_away ""
+  fi
+
+  # Start the command in its own process group, so that one signal reaches
+  # all of its processes.
+  set -m
+  "$@" &
+  CHILD=$!
+  set +m
+  say "started pid $CHILD"
+
+  while child_alive; do
+    sleep "$slice" &
+    SLEEPER=$!
+    wait "$SLEEPER" 2>/dev/null
+    SLEEPER=
+    child_alive || break
+    tick=$((tick + 1))
+    [ "$tick" -lt "$every" ] && continue
+    tick=0
+
+    evaluate
+    if [ "$STATE" = away ]; then
+      [ -z "$since" ] && since=$SECONDS
+      if [ "$PAUSED" = 1 ] && away_held "$since"; then
+        signal_group CONT
+        PAUSED=0
+        say "owner away ($REASON); resumed"
+      fi
+    else
+      since=
+      if [ "$PAUSED" = 0 ]; then
+        signal_group STOP
+        PAUSED=1
+        say "owner present ($REASON); paused"
+      fi
+    fi
+  done
+
+  wait "$CHILD"
+  CHILD_RC=$?
+  # A signal can interrupt wait before the child ends. Wait again.
+  while child_alive; do
+    wait "$CHILD"
+    CHILD_RC=$?
+  done
+  return "$CHILD_RC"
+}
+
+main() {
+  local cmd=${1:-}
+  [ $# -gt 0 ] && shift
+  case "$cmd" in
+    status) cmd_status "$@" ;;
+    wait-away) cmd_wait_away "$@" ;;
+    run) cmd_run "$@" ;;
+    help | -h | --help) usage ;;
+    '') usage >&2; exit "$EXIT_USAGE" ;;
+    *) die_usage "unknown command '$cmd'" ;;
+  esac
+}
+
+main "$@"
